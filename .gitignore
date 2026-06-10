@@ -1,0 +1,15 @@
+# Never commit secrets or real configs
+*privatekey*
+*publickey*
+*.key
+*.pem
+
+# Real WireGuard configs (commit only the *.example templates)
+wg0.conf
+client.conf
+!*.example
+
+# OS / editor cruft
+.DS_Store
+*.swp
+*~

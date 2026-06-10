@@ -1,0 +1,10 @@
+[Interface]
+PrivateKey = <CLIENT_PRIVATE_KEY>     # Generate on the client device
+Address = 10.0.2.2/32                 # Must match this peer's AllowedIPs in the server's wg0.conf
+DNS = 10.0.0.1                        # Resolve via the VPN (adjust to your DNS)
+
+[Peer]
+PublicKey = <SERVER_PUBLIC_KEY>       # The server's public key
+AllowedIPs = 0.0.0.0/0, ::/0          # Full tunnel; narrow to specific CIDRs for split tunneling
+Endpoint = <SERVER_PUBLIC_IP>:51820   # Server's public IP/hostname + port (use a static IP or DDNS)
+PersistentKeepalive = 25              # Keep NAT mappings alive when the client is behind NAT
