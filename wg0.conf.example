@@ -1,0 +1,24 @@
+[Interface]
+Address = 10.0.2.1/24                 # WireGuard server address + VPN subnet served to clients
+ListenPort = 51820                    # Default WireGuard port; must match your router's port forwarding
+DNS = 10.0.0.1                        # Resolve via the local router (adjust to your DNS)
+PrivateKey = <SERVER_PRIVATE_KEY>     # Generate on the server (see README)
+
+# Bring NAT up/down with the interface so the LAN-facing iptables rule
+# tracks the tunnel's lifecycle (no stale rules left behind on restart).
+PostUp   = iptables -t nat -A POSTROUTING -o eth0 -j MASQUERADE
+PostDown = iptables -t nat -D POSTROUTING -o eth0 -j MASQUERADE
+
+# --- Peers ---------------------------------------------------------------
+# Add one [Peer] block per client. Comment each with the user + device for
+# easy auditing, and give every peer a unique /32 in the VPN subnet.
+
+[Peer]
+# example-user — laptop
+PublicKey = <CLIENT_PUBLIC_KEY>
+AllowedIPs = 10.0.2.2/32
+
+[Peer]
+# example-user — phone
+PublicKey = <CLIENT2_PUBLIC_KEY>
+AllowedIPs = 10.0.2.3/32

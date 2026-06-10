@@ -1,90 +1,202 @@
-# WireGuard VPN Router (Raspberry Pi) Quick Setup Guide
+# WireGuard VPN Router on a Raspberry Pi
 
-## Highlights
-- Turns a Raspberry Pi/single-board computer into a WireGuard VPN router for remote access or hub-and-spoke overlays.
-- Automates NAT/iptables, IPv4 forwarding, and port forwarding to publish a secure encrypted entry point on a home/branch network.
-- Minimal footprint, headless-friendly bootstrap script for microcontroller-class hardware you can drop at remote sites.
+Turn a Raspberry Pi (or any single-board Linux device) into a self-hosted [WireGuard](https://www.wireguard.com) VPN router. Drop it on a home or branch-office network and get a secure, encrypted entry point for remote access and hub-and-spoke overlay networking — on hardware that costs less than a month of most commercial VPN services.
 
-## Notes
-1. This work was done as part of a larger project for a startup client - this work was sanitized, generalized, and posted with thier permission. 
-2. A couple of notes about conventions: I name the device `vpn-router` on the local network. I assigned the Raspberry Pi a reserved local IP of `10.0.0.2`, and configured the VPN server to reside on `10.0.2.1/32` serving the VPN subnet `10.0.2.0/24`. This guide assumes the Pi is hardwired to the router over Ethernet (`eth0`). If you run it over Wi‑Fi, switch the interface in the config to `wlan0` and ensure it is connected before applying routing changes.
-3. Security: Never commit private keys, real endpoints, or client configs to source control. Set strict perms on configs: `chmod 600` on any key files.
+> Adapted from production infrastructure I built for a distributed-systems use case. Generalized and published with permission.
 
-## Quickstart
+---
 
-1. Run `install_vpn.sh` on a fresh Raspberry Pi OS install (as root/sudo).  
-2. Generate keys on the server: `wg genkey | tee server_privatekey | wg pubkey > server_publickey`.  
-3. Fill in `wg0.conf` with your keys, chosen subnet, and interface (`eth0` or `wlan0`), then copy it to `/etc/wireguard/wg0.conf` 
-4. `chmod 600 /etc/wireguard/wg0.conf`.  
-5. Enable IPv4 forwarding in `/etc/sysctl.conf` by setting `net.ipv4.ip_forward=1`, then `sudo sysctl -p`.  
-6. Forward UDP port `51820` on your router to the WireGuard server IP (10.0.2.1 in this example).  
-7. Bring up the interface: `sudo wg-quick up wg0` and enable on boot: `sudo systemctl enable wg-quick@wg0`.  
-8. For each client, generate a keypair, fill `client.conf` with its keys and assigned IP, and add a matching `[Peer]` block in `wg0.conf`. See these files for additional hints in the comments. 
+## Why this exists
 
-## Port Forwarding on Router
+Remote sites often need a secure way to reach an internal network — without exposing services directly to the internet or paying per-seat for a managed VPN. WireGuard makes this possible with a tiny, auditable codebase and modern cryptography, and a Raspberry Pi makes it cheap and low-power enough to leave running unattended at a remote location.
 
-Enable port forwarding on your router and point incoming WireGuard UDP traffic (default `:51820`) to the WireGuard server IP (`10.0.2.1` in this example).
+This repo is the minimal, reproducible recipe: a bootstrap script, annotated config templates, and the routing/NAT setup that ties it together.
 
-## Server Side Install
+**What it demonstrates**
+- Linux network routing fundamentals — IP forwarding, NAT/`iptables` masquerading, interface lifecycle management
+- WireGuard server/client configuration and public-key (PKI) key management
+- Secure-by-default repo hygiene: secrets are templated and git-ignored, never committed
+- Clear operational docs: setup, verification, and a troubleshooting playbook
 
-### Install Dependencies
+---
 
-Starting from a fresh install of Raspberry Pi OS, run the `install_vpn.sh` file to update the pi, and install the latest version of wireguard. Depending on you linux distribution, there are other packages that may or may not need to be installed. In this repository, the `install_vpn.sh` file should install all necessary dependencies. You will need to install these as root. 
+## Architecture
 
-### WireGuard Server Configuration File
+```mermaid
+flowchart LR
+    subgraph remote["Remote clients"]
+        C1["Laptop<br/>10.0.2.2"]
+        C2["Phone<br/>10.0.2.3"]
+    end
 
-#### PKI Generation
-Generate public and private keys for your wireguard server:
+    NET(("Internet"))
+
+    subgraph lan["Home / branch LAN — 10.0.0.0/24"]
+        R["Router / gateway<br/>10.0.0.1<br/>(forwards UDP 51820)"]
+        PI["Raspberry Pi<br/>LAN: 10.0.0.2 · wg0: 10.0.2.1/24<br/>NAT masquerade out eth0"]
+        D["LAN devices &amp; services"]
+    end
+
+    C1 & C2 -- "encrypted UDP/51820" --> NET --> R --> PI
+    PI -- "routed + NAT'd" --> D
+    PI -- "full-tunnel egress" --> NET
+```
+
+**Packet path:** a remote client wraps its traffic in an encrypted WireGuard tunnel to the server's public endpoint (UDP `51820`). The home/branch router port-forwards that traffic to the Pi. The Pi decrypts it on the `wg0` interface, then NAT-masquerades it out `eth0` onto the LAN — so VPN clients can reach internal devices, and (with a full-tunnel config) route their internet traffic out through the home network too.
+
+### Conventions used in this guide
+
+| Element                | Value             | Notes                                                              |
+| ---------------------- | ----------------- | ------------------------------------------------------------------ |
+| Pi hostname            | `vpn-router`      | Friendly name on the LAN                                           |
+| Pi LAN address         | `10.0.0.2`        | Reserve this as a static/DHCP-reserved IP on your router           |
+| Router / gateway       | `10.0.0.1`        | Also used as the DNS server in the templates                       |
+| WireGuard server       | `10.0.2.1/32`     | Lives on the `wg0` interface                                       |
+| VPN subnet             | `10.0.2.0/24`     | Each client gets a unique `/32` from this range                    |
+| LAN interface          | `eth0`            | Use `wlan0` if running over Wi-Fi (see notes below)                |
+| Listen port            | `51820/udp`       | WireGuard default                                                  |
+
+> Adjust any of these to your own network. The guide assumes the Pi is wired to the router over Ethernet (`eth0`). To run over Wi-Fi, swap `eth0` for `wlan0` in `wg0.conf` and confirm the interface is connected (`ip a`) before applying routing changes.
+
+---
+
+## Repository contents
+
+| File                  | Purpose                                                              |
+| --------------------- | ------------------------------------------------------------------- |
+| `install_vpn.sh`      | Bootstrap script: updates the OS and installs WireGuard + deps       |
+| `wg0.conf.example`    | Annotated server config template (`→ /etc/wireguard/wg0.conf`)       |
+| `client.conf.example` | Annotated client config template                                     |
+
+Copy each `*.example` to its real filename and fill in your keys. The real `wg0.conf` and `client.conf` are git-ignored so secrets can't be committed by accident.
+
+---
+
+## Prerequisites
+
+- A Raspberry Pi (or similar SBC) running a fresh Raspberry Pi OS / Debian install, reachable over SSH or with a keyboard/monitor
+- The Pi wired to your router (recommended) and given a reserved LAN IP
+- Administrative access to your router to set up port forwarding
+- `root`/`sudo` on the Pi
+
+---
+
+## Server setup
+
+### 1. Install dependencies
+
+On a fresh Raspberry Pi OS install, run the bootstrap script as root. It updates the system and installs WireGuard, `iptables`, `resolvconf`, and `tcpdump` (used for verification):
+
+```bash
+sudo ./install_vpn.sh
+```
+
+### 2. Generate the server keypair
 
 ```bash
 wg genkey | tee privatekey | wg pubkey > publickey
+chmod 600 privatekey
 ```
-This command does the following:
-	•	wg genkey: Generates a new private key.
-	•	tee privatekey: Saves the private key to a file named privatekey.
-	•	wg pubkey > publickey: Pipes the private key into the wg pubkey command to generate the corresponding public key and saves it to a file named publickey.
 
-#### Server Configuation File
+- `wg genkey` creates a new private key.
+- `tee privatekey` saves it to `privatekey`.
+- `wg pubkey` derives the matching public key and writes it to `publickey`.
 
-An example `wg0.conf` file is provided with this repository. This file needs to be put in `/etc/wireguard` and filled out with all required information - see file for helpful comments. 
+### 3. Configure the server
 
-#### Server Internal IP Forwarding
+```bash
+cp wg0.conf.example wg0.conf      # then fill in your keys, subnet, and interface
+sudo cp wg0.conf /etc/wireguard/wg0.conf
+sudo chmod 600 /etc/wireguard/wg0.conf
+```
 
-##### Wireguard Configuration File
+The template's `PostUp`/`PostDown` rules bring the NAT masquerade up and down **with the interface**, so routing is enabled exactly when the tunnel is and no stale `iptables` rules linger after a restart.
 
-The internal IP routing is stood up and down as part of this file in the `PostUp` and `PostDown` sections of the file.
+### 4. Enable IPv4 forwarding
 
-NOTE: if you opt to run over wifi, the only thing that changes is the network interface in the commmand. In this case, replace `eth0` with `wlan0`. Of course, first check that this interface is connected by runnning `ip a` or `ifconfig`.
+The Pi must forward packets between interfaces to act as a router. Edit `/etc/sysctl.conf` and uncomment (or add):
 
-##### System Configuration File 
+```
+net.ipv4.ip_forward=1
+```
 
-As the root user, `nano /etc/sysctl.conf` to open the system configuration file. Scroll down until you find the `net.ipv4.ip_forward=1` line.
-If this line is commented, uncomment it, save, and then run `sudo sysctl -p` to apply the change.
+Apply it without rebooting:
 
+```bash
+sudo sysctl -p
+```
 
-### Start Wireguard Interface
+### 5. Forward the WireGuard port on your router
 
-- As root user, run `wg-quick up wg0`. 
-- To ensure the interface is working run `wg show wg0`. 
-- NOTE: you need to ensure that the client information is filled out first, at a minimum the `AllowedIPs` under the `[Peer]` section. 
-- `sudo systemctl enable wg-quick@wg0` will enable `wg0` as a system service, so it will start anytime the PI reboots. 
+On your router, forward incoming **UDP `51820`** to the Pi's WireGuard server address (`10.0.2.1` in this guide). This is what lets remote clients reach the tunnel from the internet. A static public IP or a dynamic-DNS hostname on the WAN side is recommended so clients' `Endpoint` stays valid.
 
-## Client Side Setup
+### 6. Bring up the interface
 
-1. Install WireGuard on your client device. There is an app available on iPhone, Android, and can also be download for MacOS from the App Store, or downloaded for any OS from the [WireGuard Website](https://www.wireguard.com). This provides a nice UI and abstracts alot of the PKI away from the client.
-2. Create a new tunnel from the client device. I have included an example `client.conf` in this repository. Make sure to fill it out with all the appropriate information
-3. Save the configuration and activate the tunnel. If you see the `Latest Handshake` field, along with a comparable about of data sent/received, the connection is working.
+```bash
+sudo wg-quick up wg0
+sudo wg show wg0                       # verify the interface is listening
+sudo systemctl enable wg-quick@wg0     # start automatically on boot
+```
+
+> Add at least one `[Peer]` block (with its `AllowedIPs`) before bringing the interface up.
+
+---
+
+## Client setup
+
+1. **Install WireGuard** on the client. Official apps are available for iOS, Android, macOS, Windows, and Linux from the [WireGuard website](https://www.wireguard.com/install/) — they provide a clean UI and handle key generation for you.
+2. **Create a tunnel** from `client.conf.example`: copy it, generate the client's keypair, and fill in the client private key, the server's public key, and the server's public `Endpoint`.
+3. **Register the client on the server** by adding a matching `[Peer]` block to `wg0.conf` with the client's *public* key and a unique `/32` from the VPN subnet, then reload (`sudo wg-quick down wg0 && sudo wg-quick up wg0`).
+4. **Activate the tunnel.** A populated `Latest handshake` field and a comparable amount of data sent/received means the connection is live.
+
+---
+
+## Verification
+
+```bash
+# On the server — watch for the client's traffic leaving via eth0:
+sudo tcpdump -i eth0 host 8.8.8.8
+
+# On a connected client — generate traffic:
+ping 8.8.8.8
+```
+
+Seeing the pings on `eth0` confirms the server is decrypting tunnel traffic and routing it onto the LAN correctly.
+
+---
 
 ## Troubleshooting
 
-1. If you are sending and receiving traffic on your WG interface but your client isn't receiving traffic, you IP tables aren't working properly.
+**Traffic flows on `wg0` but the client gets no connectivity → NAT isn't active.**
+The masquerade rule is normally set by `PostUp`. Confirm the interface is up (`sudo wg show wg0`) and list the rules:
 
-2. Local IP Routing - This is set up through the `PostUp` and `PostDown` sections of the wireguard configuration file. If the wg interface is up (check with `sudo wg show wg0`), the iptables *should* be configured. To check run `sudo iptables --list`. If they are not configured, each heading will be blank after you run the previous command. To manually configure them:
+```bash
+sudo iptables -t nat --list POSTROUTING
+```
+
+If the chain is empty, add the rule manually:
 
 ```bash
 sudo iptables -t nat -A POSTROUTING -o eth0 -j MASQUERADE
 ```
 
-NOTE: if you opt to run over wifi, the only thing that changes is the network interface in the commmand. In this case, replace `eth0` with `wlan0`. Of course, first check that this interface is connected by runnning `ip a` or `ifconfig`.
+**Running over Wi-Fi instead of Ethernet.**
+Replace `eth0` with `wlan0` everywhere it appears (`wg0.conf` and any manual `iptables` commands). Confirm the interface is connected first with `ip a` or `ifconfig`.
 
-3. To confirm the wireguard server is routing the traffic correctly over the `eth0` interface, you should run `sudo tcpdump -i eth0 host 8.8.8.8` on the server, and then `ping 8.8.8.8` from a connected client device. 
+**No handshake.**
+Check that the router is forwarding UDP `51820` to the Pi, that the client's `Endpoint` points at the correct public IP/hostname, and that the public IP hasn't changed (use DDNS if it does).
+
+---
+
+## Security notes
+
+- **Never commit private keys, real endpoints, or client configs.** The `.gitignore` blocks the real `*.conf` and any `*privatekey*`/`*.key` files — keep it that way.
+- Set strict permissions on every config and key: `chmod 600`.
+- Prefer **split tunneling** (narrow `AllowedIPs`) over full tunnel unless you specifically want all client traffic routed through the home network.
+- Give each client its own keypair and `/32`, and comment each `[Peer]` with the user/device so access is easy to audit and revoke.
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE).
