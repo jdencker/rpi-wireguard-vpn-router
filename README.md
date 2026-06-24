@@ -10,10 +10,10 @@ Turn a Raspberry Pi (or any single-board Linux device) into a self-hosted [WireG
 
 Remote sites often need a secure way to reach an internal network — without exposing services directly to the internet or paying per-seat for a managed VPN. WireGuard makes this possible with a tiny, auditable codebase and modern cryptography, and a Raspberry Pi makes it cheap and low-power enough to leave running unattended at a remote location.
 
-This repo is the minimal, reproducible recipe: a bootstrap script, annotated config templates, and the routing/NAT setup that ties it together.
+This repo is the minimal, reproducible recipe: a bootstrap script, annotated config templates, and the routing setup that ties it together.
 
 **What it demonstrates**
-- Linux network routing fundamentals — IP forwarding, NAT/`iptables` masquerading, interface lifecycle management
+- Linux network routing fundamentals — IP forwarding, source-preserving (no-NAT) routing with scoped `iptables` FORWARD rules, static return routes, interface lifecycle management
 - WireGuard server/client configuration and public-key (PKI) key management
 - Secure-by-default repo hygiene: secrets are templated and git-ignored, never committed
 - Clear operational docs: setup, verification, and a troubleshooting playbook
@@ -32,17 +32,21 @@ flowchart LR
     NET(("Internet"))
 
     subgraph lan["Home / branch LAN — 10.0.0.0/24"]
-        R["Router / gateway<br/>10.0.0.1<br/>(forwards UDP 51820)"]
-        PI["Raspberry Pi<br/>LAN: 10.0.0.2 · wg0: 10.0.2.1/24<br/>NAT masquerade out eth0"]
+        R["Router / gateway<br/>10.0.0.1<br/>(forwards UDP 51820 in;<br/>return route 10.0.2.0/24 → Pi)"]
+        PI["Raspberry Pi<br/>LAN: 10.0.0.2 · wg0: 10.0.2.1/24<br/>routes the tunnel onto the LAN"]
         D["LAN devices &amp; services"]
     end
 
     C1 & C2 -- "encrypted UDP/51820" --> NET --> R --> PI
-    PI -- "routed + NAT'd" --> D
-    PI -- "full-tunnel egress" --> NET
+    PI -- "routed — source IP 10.0.2.x preserved" --> D
+    D -- "replies via return route" --> R
 ```
 
-**Packet path:** a remote client wraps its traffic in an encrypted WireGuard tunnel to the server's public endpoint (UDP `51820`). The home/branch router port-forwards that traffic to the Pi. The Pi decrypts it on the `wg0` interface, then NAT-masquerades it out `eth0` onto the LAN — so VPN clients can reach internal devices, and (with a full-tunnel config) route their internet traffic out through the home network too.
+**Packet path:** a remote client wraps its traffic in an encrypted WireGuard tunnel to the server's public endpoint (UDP `51820`). The home/branch router port-forwards that traffic to the Pi, which decrypts it on the `wg0` interface and **routes** it onto the LAN — *without* rewriting the source address. LAN hosts therefore see each client's real tunnel IP (`10.0.2.x`) instead of the Pi's, so traffic stays attributable to a specific peer.
+
+Because the packets keep their `10.0.2.x` source, the LAN needs to know how to reply: add a **return route** for `10.0.2.0/24` pointing back at the Pi (see [Add the return route](#6-add-the-return-route)). That one static route is the price of source-preserving routing.
+
+> **Routed vs. NAT.** NAT (an `iptables` masquerade rule) needs zero return-path config, but it rewrites every client's source IP to the Pi's own LAN address — so downstream hosts see one IP for the whole VPN and per-device attribution is impossible. This guide uses **routed mode** to keep source IPs honest; choose NAT instead only if attribution doesn't matter and you'd rather skip the return route. Note that **full-tunnel internet egress** still works in routed mode (the gateway NATs the LAN to the WAN as usual), provided the return route lives on the **gateway** so it can deliver replies back to the Pi.
 
 ### Conventions used in this guide
 
@@ -64,9 +68,10 @@ flowchart LR
 
 | File                  | Purpose                                                              |
 | --------------------- | ------------------------------------------------------------------- |
-| `install_vpn.sh`      | Bootstrap script: updates the OS and installs WireGuard + deps       |
-| `wg0.conf.example`    | Annotated server config template (`→ /etc/wireguard/wg0.conf`)       |
-| `client.conf.example` | Annotated client config template                                     |
+| `install_vpn.sh`               | Bootstrap script: updates the OS and installs WireGuard + deps       |
+| `wg0.conf.example`             | Annotated server config template (`→ /etc/wireguard/wg0.conf`)       |
+| `client.conf.example`          | Annotated client config template                                     |
+| `99-wireguard-forward.conf`    | sysctl drop-in enabling IPv4 forwarding (`→ /etc/sysctl.d/`)         |
 
 Copy each `*.example` to its real filename and fill in your keys. The real `wg0.conf` and `client.conf` are git-ignored so secrets can't be committed by accident.
 
@@ -110,27 +115,48 @@ sudo cp wg0.conf /etc/wireguard/wg0.conf
 sudo chmod 600 /etc/wireguard/wg0.conf
 ```
 
-The template's `PostUp`/`PostDown` rules bring the NAT masquerade up and down **with the interface**, so routing is enabled exactly when the tunnel is and no stale `iptables` rules linger after a restart.
+The template's `PostUp`/`PostDown` rules add and remove scoped `FORWARD`-chain accept rules **with the interface**, so forwarding between `wg0` and `eth0` is enabled exactly when the tunnel is and no stale `iptables` rules linger after a restart. They do **not** NAT — packets keep their `10.0.2.x` source address, which is what makes the return route in step 6 necessary.
 
 ### 4. Enable IPv4 forwarding
 
-The Pi must forward packets between interfaces to act as a router. Edit `/etc/sysctl.conf` and uncomment (or add):
-
-```
-net.ipv4.ip_forward=1
-```
-
-Apply it without rebooting:
+The Pi must forward packets between interfaces to act as a router. Install the bundled drop-in (or add the line to `/etc/sysctl.conf` yourself):
 
 ```bash
-sudo sysctl -p
+sudo cp 99-wireguard-forward.conf /etc/sysctl.d/99-wireguard-forward.conf
+sudo sysctl --system
+```
+
+Confirm it took effect (expect `1`):
+
+```bash
+sysctl net.ipv4.ip_forward
 ```
 
 ### 5. Forward the WireGuard port on your router
 
 On your router, forward incoming **UDP `51820`** to the Pi's WireGuard server address (`10.0.2.1` in this guide). This is what lets remote clients reach the tunnel from the internet. A static public IP or a dynamic-DNS hostname on the WAN side is recommended so clients' `Endpoint` stays valid.
 
-### 6. Bring up the interface
+### 6. Add the return route
+
+Routed mode preserves client source IPs (`10.0.2.x`), but LAN hosts have no route for that subnet — their replies fall through to the default gateway and die. Add **one** more-specific route for `10.0.2.0/24` that points back at the Pi's LAN IP (`10.0.0.2` in this guide). Where it goes depends on your topology:
+
+- **Recommended — on the gateway/router** (works for *every* LAN host, and is the only option that supports full-tunnel internet egress). Add a static route in the router's admin UI/CLI:
+
+  ```
+  10.0.2.0/24  via  10.0.0.2
+  ```
+
+  Router static routes persist across reboots by default.
+
+- **On a single LAN host**, only if that host shares the Pi's subnet and is the only thing VPN clients need to reach:
+
+  ```bash
+  sudo ip route add 10.0.2.0/24 via 10.0.0.2
+  ```
+
+  A bare `ip route add` is wiped on reboot — persist it via your host's network manager (netplan / systemd-networkd / NetworkManager static route, or a `systemd` one-shot that runs the command at boot).
+
+### 7. Bring up the interface
 
 ```bash
 sudo wg-quick up wg0
@@ -153,38 +179,65 @@ sudo systemctl enable wg-quick@wg0     # start automatically on boot
 
 ## Verification
 
-```bash
-# On the server — watch for the client's traffic leaving via eth0:
-sudo tcpdump -i eth0 host 8.8.8.8
+The whole point of routed mode is that LAN hosts see the client's real IP — so verify that, not just connectivity.
 
-# On a connected client — generate traffic:
-ping 8.8.8.8
+```bash
+# 1. Reload the tunnel
+sudo wg-quick down wg0 && sudo wg-quick up wg0
+
+# 2. Confirm forwarding is on (expect: net.ipv4.ip_forward = 1)
+sysctl net.ipv4.ip_forward
+
+# 3. Confirm NAT is gone (expect: no MASQUERADE rule in the chain)
+sudo iptables -t nat -L POSTROUTING -n
 ```
 
-Seeing the pings on `eth0` confirms the server is decrypting tunnel traffic and routing it onto the LAN correctly.
+**Connectivity (proves the return route).** From a connected client, reach a LAN host — e.g. `curl http://10.0.0.5/` (or `ping 10.0.0.5`). It must return. A hang or timeout means the return route from step 6 is missing or wrong: the request goes out but nothing comes back.
+
+**Source IP (proves NAT is really off).** On the LAN host you just hit, watch the source address while the client generates traffic:
+
+```bash
+sudo tcpdump -ni eth0 host 10.0.0.5 and port 80
+```
+
+The source must read `10.0.2.x` (the client's tunnel IP) — **not** the Pi's LAN address. If you still see the Pi's IP, a MASQUERADE rule is still in effect (check step 3 and the Troubleshooting note below).
 
 ---
 
 ## Troubleshooting
 
-**Traffic flows on `wg0` but the client gets no connectivity → NAT isn't active.**
-The masquerade rule is normally set by `PostUp`. Confirm the interface is up (`sudo wg show wg0`) and list the rules:
+**Client connects but can't reach LAN hosts at all → forwarding or the FORWARD rule is missing.**
+Confirm forwarding is on (`sysctl net.ipv4.ip_forward` → `1`) and that the interface's accept rules are present (`PostUp` sets them):
 
 ```bash
-sudo iptables -t nat --list POSTROUTING
+sudo iptables -L FORWARD -n -v | grep -E 'wg0|eth0'
 ```
 
-If the chain is empty, add the rule manually:
+If they're absent, the tunnel may be down (`sudo wg show wg0`) — reload it, or add them manually:
 
 ```bash
-sudo iptables -t nat -A POSTROUTING -o eth0 -j MASQUERADE
+sudo iptables -A FORWARD -i wg0 -o eth0 -j ACCEPT
+sudo iptables -A FORWARD -i eth0 -o wg0 -j ACCEPT
 ```
+
+**Requests reach a LAN host but replies never come back / `curl` hangs → the return route is missing.**
+The destination is replying to `10.0.2.x` and has no route for it. Add the `10.0.2.0/24` route (see [step 6](#6-add-the-return-route)) on the gateway (preferred) or the host, and make it persist across reboots.
+
+**A LAN host still sees the Pi's IP instead of `10.0.2.x` → a MASQUERADE rule is still active.**
+Routed mode must not NAT. List and remove any leftover masquerade rule:
+
+```bash
+sudo iptables -t nat -L POSTROUTING -n
+sudo iptables -t nat -D POSTROUTING -o eth0 -j MASQUERADE   # repeat until none remain
+```
+
+Then reload the tunnel so only the template's `FORWARD` rules apply.
 
 **Running over Wi-Fi instead of Ethernet.**
 Replace `eth0` with `wlan0` everywhere it appears (`wg0.conf` and any manual `iptables` commands). Confirm the interface is connected first with `ip a` or `ifconfig`.
 
 **No handshake.**
-Check that the router is forwarding UDP `51820` to the Pi, that the client's `Endpoint` points at the correct public IP/hostname, and that the public IP hasn't changed (use DDNS if it does).
+Check that the router is forwarding UDP `51820` to the Pi, that the client's `Endpoint` points at the correct public IP/hostname, and that the public IP hasn't changed.
 
 ---
 
@@ -194,6 +247,7 @@ Check that the router is forwarding UDP `51820` to the Pi, that the client's `En
 - Set strict permissions on every config and key: `chmod 600`.
 - Prefer **split tunneling** (narrow `AllowedIPs`) over full tunnel unless you specifically want all client traffic routed through the home network.
 - Give each client its own keypair and `/32`, and comment each `[Peer]` with the user/device so access is easy to audit and revoke.
+- Routed mode makes VPN clients reachable *from* the LAN (the `eth0 → wg0` accept rule allows the return path). This is intended — it's what lets replies flow — but it also means LAN hosts can initiate connections to `10.0.2.x`. Tighten the `FORWARD` rules (e.g. add `-m conntrack --ctstate ESTABLISHED,RELATED` on the `eth0 → wg0` direction) if you want replies only, not LAN-initiated sessions.
 
 ---
 

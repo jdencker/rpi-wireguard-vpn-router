@@ -4,10 +4,17 @@ ListenPort = 51820                    # Default WireGuard port; must match your 
 DNS = 10.0.0.1                        # Resolve via the local router (adjust to your DNS)
 PrivateKey = <SERVER_PRIVATE_KEY>     # Generate on the server (see README)
 
-# Bring NAT up/down with the interface so the LAN-facing iptables rule
-# tracks the tunnel's lifecycle (no stale rules left behind on restart).
-PostUp   = iptables -t nat -A POSTROUTING -o eth0 -j MASQUERADE
-PostDown = iptables -t nat -D POSTROUTING -o eth0 -j MASQUERADE
+# Routed mode: forward VPN traffic onto the LAN WITHOUT rewriting its source
+# address, so LAN hosts see each client's real tunnel IP (10.0.2.x) instead of
+# the Pi's — keeping traffic attributable to a specific peer. These rules allow
+# forwarding in both directions and are torn down with the interface, so no
+# stale rules linger after a restart. They cover a default-DROP FORWARD chain
+# and are harmless if it already defaults to ACCEPT.
+#   -i wg0 -o eth0  = requests in the VPN->LAN direction
+#   -i eth0 -o wg0  = the replies coming back
+# Routed mode needs a return route for 10.0.2.0/24 on your LAN — see the README.
+PostUp   = iptables -A FORWARD -i wg0 -o eth0 -j ACCEPT; iptables -A FORWARD -i eth0 -o wg0 -j ACCEPT
+PostDown = iptables -D FORWARD -i wg0 -o eth0 -j ACCEPT; iptables -D FORWARD -i eth0 -o wg0 -j ACCEPT
 
 # --- Peers ---------------------------------------------------------------
 # Add one [Peer] block per client. Comment each with the user + device for
