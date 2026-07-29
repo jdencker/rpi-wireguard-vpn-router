@@ -1,22 +1,23 @@
 # WireGuard VPN Router on a Raspberry Pi
 
-Turn a Raspberry Pi (or any single-board Linux device) into a self-hosted [WireGuard](https://www.wireguard.com) VPN router. Drop it on a home or branch-office network and get a secure, encrypted entry point for remote access and hub-and-spoke overlay networking — on hardware that costs less than a month of most commercial VPN services.
+A compact, production-minded network project that turns a Raspberry Pi into a secure, self-hosted WireGuard gateway for home and branch-office environments. It provides remote clients with encrypted access to internal services without relying on a commercial VPN subscription or cloud-managed infrastructure.
 
-> Adapted from production infrastructure I built for a distributed-systems use case. Generalized and published with permission.
+> Adapted from production networking work I built for an industrial distributed-systems use case and generalized for public use with permission.
 
----
+## Project overview
 
-## Why this exists
+This repository demonstrates a practical, low-cost implementation of a routed WireGuard deployment. The design emphasizes clarity, security, and operational realism rather than abstraction.
 
-Remote sites often need a secure way to reach an internal network — without exposing services directly to the internet or paying per-seat for a managed VPN. WireGuard makes this possible with a tiny, auditable codebase and modern cryptography, and a Raspberry Pi makes it cheap and low-power enough to leave running unattended at a remote location.
+### What this project showcases
 
-This repo is the minimal, reproducible recipe: a bootstrap script, annotated config templates, and the routing/NAT setup that ties it together.
+- Linux networking fundamentals: IP forwarding, interface-based routing, and scoped `iptables` forwarding rules
+- WireGuard deployment patterns: server/client configuration, public-key management, and peer onboarding
+- Secure-by-default operations: templated configs, secret hygiene, and explicit verification steps
+- Systems thinking: the project is documented as a complete workflow, not just a config snippet
 
-**What it demonstrates**
-- Linux network routing fundamentals — IP forwarding, NAT/`iptables` masquerading, interface lifecycle management
-- WireGuard server/client configuration and public-key (PKI) key management
-- Secure-by-default repo hygiene: secrets are templated and git-ignored, never committed
-- Clear operational docs: setup, verification, and a troubleshooting playbook
+### Why it matters
+
+Remote sites and distributed teams often need reliable access to internal resources without exposing services directly to the internet. A Raspberry Pi running WireGuard offers a cost-effective, transparent alternative to managed VPN offerings.
 
 ---
 
@@ -32,64 +33,68 @@ flowchart LR
     NET(("Internet"))
 
     subgraph lan["Home / branch LAN — 10.0.0.0/24"]
-        R["Router / gateway<br/>10.0.0.1<br/>(forwards UDP 51820)"]
-        PI["Raspberry Pi<br/>LAN: 10.0.0.2 · wg0: 10.0.2.1/24<br/>NAT masquerade out eth0"]
-        D["LAN devices &amp; services"]
+        R["Router / gateway<br/>10.0.0.1<br/>(forwards UDP 51820 in;<br/>return route 10.0.2.0/24 → Pi)"]
+        PI["Raspberry Pi<br/>LAN: 10.0.0.2 · wg0: 10.0.2.1/24<br/>routes the tunnel onto the LAN"]
+        D["LAN devices & services"]
     end
 
     C1 & C2 -- "encrypted UDP/51820" --> NET --> R --> PI
-    PI -- "routed + NAT'd" --> D
-    PI -- "full-tunnel egress" --> NET
+    PI -- "routed — source IP 10.0.2.x preserved" --> D
+    D -- "replies via return route" --> R
 ```
 
-**Packet path:** a remote client wraps its traffic in an encrypted WireGuard tunnel to the server's public endpoint (UDP `51820`). The home/branch router port-forwards that traffic to the Pi. The Pi decrypts it on the `wg0` interface, then NAT-masquerades it out `eth0` onto the LAN — so VPN clients can reach internal devices, and (with a full-tunnel config) route their internet traffic out through the home network too.
+The traffic flow is intentionally simple: a remote client connects to the Pi over WireGuard, the Pi decrypts the tunnel traffic, and forwards it onto the local LAN without rewriting the client's source IP. That preserves attribution and keeps the setup transparent to downstream hosts.
+
+> Routed mode requires one additional static route on the LAN for `10.0.2.0/24` pointing back to the Pi. This is the key trade-off compared with NAT-based designs.
 
 ### Conventions used in this guide
 
-| Element                | Value             | Notes                                                              |
-| ---------------------- | ----------------- | ------------------------------------------------------------------ |
-| Pi hostname            | `vpn-router`      | Friendly name on the LAN                                           |
-| Pi LAN address         | `10.0.0.2`        | Reserve this as a static/DHCP-reserved IP on your router           |
-| Router / gateway       | `10.0.0.1`        | Also used as the DNS server in the templates                       |
-| WireGuard server       | `10.0.2.1/32`     | Lives on the `wg0` interface                                       |
-| VPN subnet             | `10.0.2.0/24`     | Each client gets a unique `/32` from this range                    |
-| LAN interface          | `eth0`            | Use `wlan0` if running over Wi-Fi (see notes below)                |
-| Listen port            | `51820/udp`       | WireGuard default                                                  |
-
-> Adjust any of these to your own network. The guide assumes the Pi is wired to the router over Ethernet (`eth0`). To run over Wi-Fi, swap `eth0` for `wlan0` in `wg0.conf` and confirm the interface is connected (`ip a`) before applying routing changes.
+| Element | Value | Notes |
+| --- | --- | --- |
+| Pi hostname | `vpn-router` | Friendly name on the LAN |
+| Pi LAN address | `10.0.0.2` | Reserve this as a static or DHCP-reserved IP |
+| Router / gateway | `10.0.0.1` | Also used as the DNS server in the templates |
+| WireGuard server | `10.0.2.1/32` | Lives on the `wg0` interface |
+| VPN subnet | `10.0.2.0/24` | Each client gets a unique `/32` from this range |
+| LAN interface | `eth0` | Use `wlan0` if running over Wi-Fi |
+| Listen port | `51820/udp` | Standard WireGuard port |
 
 ---
 
 ## Repository contents
 
-| File                  | Purpose                                                              |
-| --------------------- | ------------------------------------------------------------------- |
-| `install_vpn.sh`      | Bootstrap script: updates the OS and installs WireGuard + deps       |
-| `wg0.conf.example`    | Annotated server config template (`→ /etc/wireguard/wg0.conf`)       |
-| `client.conf.example` | Annotated client config template                                     |
+| File | Purpose |
+| --- | --- |
+| `install_vpn.sh` | Bootstrap script that updates the OS and installs WireGuard dependencies |
+| `wg0.conf.example` | Annotated server config template for `/etc/wireguard/wg0.conf` |
+| `client.conf.example` | Annotated client config template |
+| `99-wireguard-forward.conf` | `sysctl` drop-in that enables IPv4 forwarding |
 
-Copy each `*.example` to its real filename and fill in your keys. The real `wg0.conf` and `client.conf` are git-ignored so secrets can't be committed by accident.
+Copy each `*.example` file to its real name and fill in your own keys and addresses before deployment.
 
 ---
 
 ## Prerequisites
 
-- A Raspberry Pi (or similar SBC) running a fresh Raspberry Pi OS / Debian install, reachable over SSH or with a keyboard/monitor
-- The Pi wired to your router (recommended) and given a reserved LAN IP
-- Administrative access to your router to set up port forwarding
-- `root`/`sudo` on the Pi
+- A Raspberry Pi or similar single-board Linux device running Raspberry Pi OS or Debian
+- Network access to the device over SSH or a keyboard/monitor
+- A reserved LAN IP for the Pi on your home or office network
+- Administrative access to the upstream router for port forwarding
+- `root` or `sudo` access on the Pi
 
 ---
 
-## Server setup
+## Setup guide
 
 ### 1. Install dependencies
 
-On a fresh Raspberry Pi OS install, run the bootstrap script as root. It updates the system and installs WireGuard, `iptables`, `resolvconf`, and `tcpdump` (used for verification):
+On a fresh Raspberry Pi OS install, run the bootstrap script as root:
 
 ```bash
 sudo ./install_vpn.sh
 ```
+
+This installs WireGuard, `iptables`, `resolvconf`, and `tcpdump`.
 
 ### 2. Generate the server keypair
 
@@ -98,102 +103,104 @@ wg genkey | tee privatekey | wg pubkey > publickey
 chmod 600 privatekey
 ```
 
-- `wg genkey` creates a new private key.
-- `tee privatekey` saves it to `privatekey`.
-- `wg pubkey` derives the matching public key and writes it to `publickey`.
-
 ### 3. Configure the server
 
 ```bash
-cp wg0.conf.example wg0.conf      # then fill in your keys, subnet, and interface
+cp wg0.conf.example wg0.conf
 sudo cp wg0.conf /etc/wireguard/wg0.conf
 sudo chmod 600 /etc/wireguard/wg0.conf
 ```
 
-The template's `PostUp`/`PostDown` rules bring the NAT masquerade up and down **with the interface**, so routing is enabled exactly when the tunnel is and no stale `iptables` rules linger after a restart.
+The example config includes `PostUp` and `PostDown` rules that add and remove interface-scoped `FORWARD` accept rules. This keeps the forwarding path consistent without leaving stale `iptables` rules behind.
 
 ### 4. Enable IPv4 forwarding
 
-The Pi must forward packets between interfaces to act as a router. Edit `/etc/sysctl.conf` and uncomment (or add):
-
+```bash
+sudo cp 99-wireguard-forward.conf /etc/sysctl.d/99-wireguard-forward.conf
+sudo sysctl --system
 ```
-net.ipv4.ip_forward=1
-```
 
-Apply it without rebooting:
+Verify the setting:
 
 ```bash
-sudo sysctl -p
+sysctl net.ipv4.ip_forward
 ```
+
+Expected result: `1`.
 
 ### 5. Forward the WireGuard port on your router
 
-On your router, forward incoming **UDP `51820`** to the Pi's WireGuard server address (`10.0.2.1` in this guide). This is what lets remote clients reach the tunnel from the internet. A static public IP or a dynamic-DNS hostname on the WAN side is recommended so clients' `Endpoint` stays valid.
+Forward incoming UDP `51820` to the Pi so remote clients can reach the WireGuard service from the internet. A static public IP or a dynamic DNS hostname is recommended so the client `Endpoint` remains stable.
 
-### 6. Bring up the interface
+### 6. Add the return route
+
+Because this setup preserves client source IPs, the LAN needs a route back to the VPN subnet:
+
+```text
+10.0.2.0/24 via 10.0.0.2
+```
+
+Preferred placement: the gateway/router. This makes the route available to every LAN host and supports full-tunnel internet egress.
+
+### 7. Bring the interface up
 
 ```bash
 sudo wg-quick up wg0
-sudo wg show wg0                       # verify the interface is listening
-sudo systemctl enable wg-quick@wg0     # start automatically on boot
+sudo wg show wg0
+sudo systemctl enable wg-quick@wg0
 ```
 
-> Add at least one `[Peer]` block (with its `AllowedIPs`) before bringing the interface up.
+> Add at least one `[Peer]` block with a matching `AllowedIPs` value before bringing the interface up.
 
 ---
 
 ## Client setup
 
-1. **Install WireGuard** on the client. Official apps are available for iOS, Android, macOS, Windows, and Linux from the [WireGuard website](https://www.wireguard.com/install/) — they provide a clean UI and handle key generation for you.
-2. **Create a tunnel** from `client.conf.example`: copy it, generate the client's keypair, and fill in the client private key, the server's public key, and the server's public `Endpoint`.
-3. **Register the client on the server** by adding a matching `[Peer]` block to `wg0.conf` with the client's *public* key and a unique `/32` from the VPN subnet, then reload (`sudo wg-quick down wg0 && sudo wg-quick up wg0`).
-4. **Activate the tunnel.** A populated `Latest handshake` field and a comparable amount of data sent/received means the connection is live.
+1. Install WireGuard on the client device using the official app for iOS, Android, macOS, Windows, or Linux.
+2. Copy `client.conf.example`, generate the client keypair, and populate the client private key, server public key, and public `Endpoint`.
+3. Add a matching `[Peer]` block to the server config with the client's public key and a unique `/32` from the VPN subnet.
+4. Reload the tunnel and confirm the handshake is active.
 
 ---
 
 ## Verification
 
-```bash
-# On the server — watch for the client's traffic leaving via eth0:
-sudo tcpdump -i eth0 host 8.8.8.8
+The strongest proof of a correct routed deployment is that LAN hosts see the client's real tunnel IP rather than the Pi's LAN address.
 
-# On a connected client — generate traffic:
-ping 8.8.8.8
+```bash
+sudo wg-quick down wg0 && sudo wg-quick up wg0
+sysctl net.ipv4.ip_forward
+sudo iptables -t nat -L POSTROUTING -n
 ```
 
-Seeing the pings on `eth0` confirms the server is decrypting tunnel traffic and routing it onto the LAN correctly.
+From a connected client, test access to a LAN host such as `curl http://10.0.0.5/` or `ping 10.0.0.5`. If the request hangs, the return route is likely missing or incorrect.
+
+To confirm source preservation on the LAN side, run:
+
+```bash
+sudo tcpdump -ni eth0 host 10.0.0.5 and port 80
+```
+
+You should see traffic arriving from `10.0.2.x`, not from the Pi's LAN address.
 
 ---
 
 ## Troubleshooting
 
-**Traffic flows on `wg0` but the client gets no connectivity → NAT isn't active.**
-The masquerade rule is normally set by `PostUp`. Confirm the interface is up (`sudo wg show wg0`) and list the rules:
-
-```bash
-sudo iptables -t nat --list POSTROUTING
-```
-
-If the chain is empty, add the rule manually:
-
-```bash
-sudo iptables -t nat -A POSTROUTING -o eth0 -j MASQUERADE
-```
-
-**Running over Wi-Fi instead of Ethernet.**
-Replace `eth0` with `wlan0` everywhere it appears (`wg0.conf` and any manual `iptables` commands). Confirm the interface is connected first with `ip a` or `ifconfig`.
-
-**No handshake.**
-Check that the router is forwarding UDP `51820` to the Pi, that the client's `Endpoint` points at the correct public IP/hostname, and that the public IP hasn't changed (use DDNS if it does).
+- If clients can connect but cannot reach LAN hosts, verify IPv4 forwarding and the `FORWARD` rules.
+- If traffic reaches the target host but replies never return, the `10.0.2.0/24` return route is missing.
+- If the LAN still sees the Pi's address instead of the client tunnel IP, a masquerade rule is still active and should be removed.
+- If you are using Wi-Fi rather than Ethernet, substitute `wlan0` for `eth0` in the config and manual `iptables` commands.
+- If there is no handshake, confirm that UDP `51820` is forwarded correctly and that the client `Endpoint` is valid.
 
 ---
 
 ## Security notes
 
-- **Never commit private keys, real endpoints, or client configs.** The `.gitignore` blocks the real `*.conf` and any `*privatekey*`/`*.key` files — keep it that way.
-- Set strict permissions on every config and key: `chmod 600`.
-- Prefer **split tunneling** (narrow `AllowedIPs`) over full tunnel unless you specifically want all client traffic routed through the home network.
-- Give each client its own keypair and `/32`, and comment each `[Peer]` with the user/device so access is easy to audit and revoke.
+- Never commit private keys, real endpoints, or client configs. The repository is set up to keep real `*.conf` and key material out of version control.
+- Set restrictive permissions on configs and keys with `chmod 600`.
+- Prefer split tunneling for most deployments unless all client traffic should be routed through the home network.
+- Give each client its own keypair and `/32` and comment each `[Peer]` entry to support auditing and revocation.
 
 ---
 
